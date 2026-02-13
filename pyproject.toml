@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blender-codex-mcp"
+version = "0.1.0"
+description = "Blender MCP server for Codex using headless Blender subprocess execution."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "mcp>=1.1.0",
+]
+
+[project.scripts]
+blender-codex-mcp = "blender_codex_mcp.server:main"
+
+[tool.setuptools]
+packages = ["blender_codex_mcp"]
