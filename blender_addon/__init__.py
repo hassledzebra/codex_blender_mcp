@@ -9,14 +9,17 @@ bl_info = {
 }
 
 import json
+import math
 import socket
 import tempfile
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 
 import bpy
 from bpy.props import IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
+from mathutils import Vector
 
 
 @dataclass
@@ -28,21 +31,52 @@ class _State:
 _STATE = _State()
 
 
+def _json_safe(value):
+    try:
+        json.dumps(value)
+        return value
+    except Exception:
+        return str(value)
+
+
+def _vector3(value) -> list[float]:
+    return [float(v) for v in value]
+
+
+def _object_bounds(obj) -> dict | None:
+    if not hasattr(obj, "bound_box") or obj.type in {"LIGHT", "CAMERA"}:
+        return None
+    try:
+        corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    except Exception:
+        return None
+    mins = [min(c[i] for c in corners) for i in range(3)]
+    maxs = [max(c[i] for c in corners) for i in range(3)]
+    return {"min": [float(v) for v in mins], "max": [float(v) for v in maxs]}
+
+
+def _object_payload(obj) -> dict:
+    return {
+        "name": obj.name,
+        "type": obj.type,
+        "location": _vector3(obj.location),
+        "rotation_euler": _vector3(obj.rotation_euler),
+        "scale": _vector3(obj.scale),
+        "dimensions": _vector3(obj.dimensions),
+        "visible_viewport": not obj.hide_get() and not obj.hide_viewport,
+        "visible_render": not obj.hide_render,
+        "collections": [col.name for col in obj.users_collection],
+        "bounds_world": _object_bounds(obj),
+    }
+
+
 def _scene_payload() -> dict:
     return {
         "scene_name": bpy.context.scene.name,
         "frame_current": bpy.context.scene.frame_current,
         "object_count": len(bpy.data.objects),
-        "objects": [
-            {
-                "name": obj.name,
-                "type": obj.type,
-                "location": [float(v) for v in obj.location],
-                "rotation_euler": [float(v) for v in obj.rotation_euler],
-                "scale": [float(v) for v in obj.scale],
-            }
-            for obj in bpy.data.objects
-        ],
+        "active_object": bpy.context.active_object.name if bpy.context.active_object else None,
+        "objects": [_object_payload(obj) for obj in bpy.data.objects],
     }
 
 
@@ -79,6 +113,223 @@ def _add_primitive(args: dict) -> dict:
     return {"ok": True, "object_name": bpy.context.active_object.name if bpy.context.active_object else None}
 
 
+def _resolve_view3d_context(index: int = 0) -> dict | None:
+    matches: list[dict] = []
+    for window in bpy.context.window_manager.windows:
+        screen = window.screen
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            region = next((r for r in area.regions if r.type == "WINDOW"), None)
+            space = next((s for s in area.spaces if s.type == "VIEW_3D"), None)
+            if region is None or space is None:
+                continue
+            matches.append(
+                {
+                    "window": window,
+                    "screen": screen,
+                    "area": area,
+                    "region": region,
+                    "space_data": space,
+                }
+            )
+    if not matches:
+        return None
+    safe_index = max(0, min(index, len(matches) - 1))
+    return matches[safe_index]
+
+
+def _coerce_triplet(args: dict, prefix: str, default: tuple[float, float, float]) -> tuple[float, float, float]:
+    if prefix in args and isinstance(args[prefix], (list, tuple)) and len(args[prefix]) == 3:
+        return tuple(float(v) for v in args[prefix])
+    return (
+        float(args.get(f"{prefix}_x", default[0])),
+        float(args.get(f"{prefix}_y", default[1])),
+        float(args.get(f"{prefix}_z", default[2])),
+    )
+
+
+def _ensure_camera(name: str):
+    camera = bpy.data.objects.get(name)
+    if camera is not None and camera.type == "CAMERA":
+        return camera
+    camera_data = bpy.data.cameras.new(name)
+    camera = bpy.data.objects.new(name, camera_data)
+    bpy.context.scene.collection.objects.link(camera)
+    return camera
+
+
+def _look_at(obj, target: Vector) -> None:
+    direction = target - obj.location
+    if direction.length == 0:
+        return
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def _configure_camera(args: dict) -> dict:
+    camera_name = str(args.get("camera_name", "CodexMCP_Camera")).strip() or "CodexMCP_Camera"
+    camera = _ensure_camera(camera_name)
+    camera.location = _coerce_triplet(args, "location", tuple(camera.location))
+    camera.data.lens = float(args.get("lens", camera.data.lens))
+    camera_type = str(args.get("camera_type", camera.data.type)).strip().upper() or camera.data.type
+    if camera_type in {"PERSP", "ORTHO", "PANO"}:
+        camera.data.type = camera_type
+    if camera.data.type == "ORTHO" and "ortho_scale" in args:
+        camera.data.ortho_scale = float(args.get("ortho_scale", camera.data.ortho_scale))
+    target_name = str(args.get("target_object_name", "")).strip()
+    if target_name:
+        target_obj = bpy.data.objects.get(target_name)
+        if target_obj is not None:
+            _look_at(camera, target_obj.matrix_world.translation.copy())
+    elif any(key in args for key in ("target", "target_x", "target_y", "target_z")):
+        _look_at(camera, Vector(_coerce_triplet(args, "target", (0.0, 0.0, 0.0))))
+    if bool(args.get("set_active", True)):
+        bpy.context.scene.camera = camera
+    bpy.context.view_layer.update()
+    return {"ok": True, "camera": _object_payload(camera)}
+
+
+def _set_visibility(args: dict) -> dict:
+    raw_names = args.get("object_names", [])
+    if isinstance(raw_names, str):
+        object_names = [raw_names]
+    elif isinstance(raw_names, list):
+        object_names = [str(name) for name in raw_names]
+    else:
+        object_names = []
+    requested = set(object_names)
+    isolate = bool(args.get("isolate", True))
+    hidden = bool(args.get("hidden", False))
+    keep_cameras_lights = bool(args.get("keep_cameras_lights", True))
+    changed: list[str] = []
+    missing = sorted(name for name in requested if bpy.data.objects.get(name) is None)
+
+    for obj in bpy.data.objects:
+        if keep_cameras_lights and obj.type in {"CAMERA", "LIGHT"}:
+            continue
+        if isolate:
+            new_hidden = obj.name not in requested
+        elif obj.name in requested:
+            new_hidden = hidden
+        else:
+            continue
+        obj.hide_set(new_hidden)
+        obj.hide_viewport = new_hidden
+        obj.hide_render = new_hidden
+        changed.append(obj.name)
+    bpy.context.view_layer.update()
+    return {"ok": True, "changed_objects": changed, "missing_objects": missing}
+
+
+def _render_snapshot(args: dict) -> dict:
+    save_path = str(args.get("save_path", "")).strip()
+    if not save_path:
+        root = bpy.path.abspath("//") if bpy.data.filepath else tempfile.gettempdir()
+        save_path = str(Path(root) / "codex_render_snapshot.png")
+
+    include_objects = args.get("include_objects", [])
+    if isinstance(include_objects, str):
+        include_objects = [include_objects]
+    if include_objects:
+        visibility_response = _set_visibility(
+            {
+                "object_names": [str(name) for name in include_objects],
+                "isolate": True,
+                "keep_cameras_lights": True,
+            }
+        )
+        if not visibility_response.get("ok"):
+            return visibility_response
+
+    if any(
+        key in args
+        for key in (
+            "camera_name",
+            "location",
+            "location_x",
+            "location_y",
+            "location_z",
+            "target",
+            "target_x",
+            "target_y",
+            "target_z",
+            "target_object_name",
+            "lens",
+            "camera_type",
+            "ortho_scale",
+        )
+    ):
+        camera_response = _configure_camera(args)
+        if not camera_response.get("ok"):
+            return camera_response
+
+    render_mode = str(args.get("render_mode", "viewport")).strip().lower() or "viewport"
+    output_path = Path(save_path).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    save_path = str(output_path)
+
+    scene = bpy.context.scene
+    old_path = scene.render.filepath
+    old_format = scene.render.image_settings.file_format
+    old_res_x = scene.render.resolution_x
+    old_res_y = scene.render.resolution_y
+    old_engine = scene.render.engine
+    old_transparent = scene.render.film_transparent
+
+    scene.render.filepath = save_path
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.resolution_x = int(args.get("resolution_x", old_res_x))
+    scene.render.resolution_y = int(args.get("resolution_y", old_res_y))
+    scene.render.film_transparent = bool(args.get("transparent_background", old_transparent))
+    bpy.context.view_layer.update()
+
+    try:
+        if render_mode == "viewport":
+            view_context = _resolve_view3d_context(int(args.get("view_index", 0)))
+            if view_context is None:
+                return {"ok": False, "error": "No VIEW_3D area found to capture viewport."}
+            space = view_context["space_data"]
+            region_3d = space.region_3d
+            old_view_perspective = region_3d.view_perspective
+            old_shading_type = space.shading.type
+            old_color_type = getattr(space.shading, "color_type", None)
+            old_xray = getattr(space.shading, "show_xray", None)
+            old_xray_alpha = getattr(space.shading, "xray_alpha", None)
+            try:
+                region_3d.view_perspective = "CAMERA"
+                space.shading.type = str(args.get("shading_type", "SOLID")).strip().upper()
+                if hasattr(space.shading, "color_type"):
+                    space.shading.color_type = str(args.get("color_type", "MATERIAL")).strip().upper()
+                if hasattr(space.shading, "show_xray") and "xray_alpha" in args:
+                    space.shading.show_xray = True
+                if hasattr(space.shading, "xray_alpha") and "xray_alpha" in args:
+                    space.shading.xray_alpha = float(args.get("xray_alpha", old_xray_alpha if old_xray_alpha is not None else 0.5))
+                with bpy.context.temp_override(**view_context):
+                    bpy.ops.render.opengl(write_still=True, view_context=True)
+            finally:
+                region_3d.view_perspective = old_view_perspective
+                space.shading.type = old_shading_type
+                if hasattr(space.shading, "color_type") and old_color_type is not None:
+                    space.shading.color_type = old_color_type
+                if hasattr(space.shading, "show_xray") and old_xray is not None:
+                    space.shading.show_xray = old_xray
+                if hasattr(space.shading, "xray_alpha") and old_xray_alpha is not None:
+                    space.shading.xray_alpha = old_xray_alpha
+            return {"ok": True, "save_path": save_path, "capture_method": "viewport", "camera": scene.camera.name if scene.camera else None}
+
+        engine = {"workbench": "BLENDER_WORKBENCH", "eevee": "BLENDER_EEVEE", "cycles": "CYCLES"}.get(render_mode, old_engine)
+        scene.render.engine = engine
+        bpy.ops.render.render(write_still=True)
+        return {"ok": True, "save_path": save_path, "capture_method": "render", "render_engine": scene.render.engine, "camera": scene.camera.name if scene.camera else None}
+    finally:
+        scene.render.filepath = old_path
+        scene.render.image_settings.file_format = old_format
+        scene.render.resolution_x = old_res_x
+        scene.render.resolution_y = old_res_y
+        scene.render.engine = old_engine
+        scene.render.film_transparent = old_transparent
+
+
 def _execute_command(command: str, args: dict) -> dict:
     if command == "ping":
         return {"ok": True, "message": "addon_alive"}
@@ -104,74 +355,31 @@ def _execute_command(command: str, args: dict) -> dict:
         return {"ok": True, "result": list(result), "save_path": save_path}
     if command == "add_primitive":
         return _add_primitive(args)
+    if command == "set_visibility":
+        return _set_visibility(args)
+    if command == "configure_camera":
+        return _configure_camera(args)
+    if command == "render_snapshot":
+        return _render_snapshot(args)
     if command == "exec_python":
         source = str(args.get("python_code", ""))
         if not source:
             return {"ok": False, "error": "Missing python_code."}
-        local_env: dict = {}
-        exec(source, {"bpy": bpy, "__builtins__": __builtins__}, local_env)
-        result_obj = local_env.get("result")
-        try:
-            json.dumps(result_obj)
-            result_data = result_obj
-        except Exception:
-            result_data = str(result_obj)
+        exec_env: dict = {
+            "bpy": bpy,
+            "json": json,
+            "math": math,
+            "Path": Path,
+            "Vector": Vector,
+            "__builtins__": __builtins__,
+        }
+        exec(source, exec_env, exec_env)
+        result_data = _json_safe(exec_env.get("result"))
         return {"ok": True, "result": result_data}
     if command == "viewport_snapshot":
-        save_path = str(args.get("save_path", "")).strip()
-        if not save_path:
-            save_path = str(
-                bpy.path.abspath(
-                    "//"
-                    if bpy.data.filepath
-                    else tempfile.gettempdir() + "/"
-                )
-            )
-            if not save_path.endswith(("/", "\\")):
-                save_path += "/"
-            save_path += "codex_viewport_snapshot.png"
-
-        old_path = bpy.context.scene.render.filepath
-        old_format = bpy.context.scene.render.image_settings.file_format
-        bpy.context.scene.render.filepath = save_path
-        bpy.context.scene.render.image_settings.file_format = "PNG"
-
-        view_context = None
-        for window in bpy.context.window_manager.windows:
-            screen = window.screen
-            for area in screen.areas:
-                if area.type != "VIEW_3D":
-                    continue
-                region = None
-                for r in area.regions:
-                    if r.type == "WINDOW":
-                        region = r
-                        break
-                if region is None:
-                    continue
-                view_context = {
-                    "window": window,
-                    "screen": screen,
-                    "area": area,
-                    "region": region,
-                }
-                break
-            if view_context is not None:
-                break
-
-        if view_context is None:
-            bpy.context.scene.render.filepath = old_path
-            bpy.context.scene.render.image_settings.file_format = old_format
-            return {"ok": False, "error": "No VIEW_3D area found to capture viewport."}
-
-        try:
-            with bpy.context.temp_override(**view_context):
-                bpy.ops.render.opengl(write_still=True, view_context=True)
-        finally:
-            bpy.context.scene.render.filepath = old_path
-            bpy.context.scene.render.image_settings.file_format = old_format
-
-        return {"ok": True, "save_path": save_path}
+        forwarded_args = dict(args)
+        forwarded_args["render_mode"] = "viewport"
+        return _render_snapshot(forwarded_args)
     return {"ok": False, "error": "Unknown command.", "details": {"command": command}}
 
 

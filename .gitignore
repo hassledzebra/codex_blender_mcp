@@ -12,7 +12,6 @@ blender_codex_mcp.egg-info/
 # Generated test/design outputs
 *.blend
 viewport_check*.png
-codex_blender_mcp_addon.zip
 
 # Local launch helpers
 .env

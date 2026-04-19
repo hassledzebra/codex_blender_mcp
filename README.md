@@ -9,6 +9,29 @@ Codex MCP server with two execution modes:
 
 - `blender_codex_mcp/`: Python MCP server package
 - `blender_addon/__init__.py`: installable Blender addon entry file
+- `codex_blender_mcp_addon.zip`: ready-to-install Blender addon archive checked into this repo
+- `skills/codex-mcp-usage/SKILL.md`: repo copy of the Codex skill for this MCP workflow
+
+## Release Notes
+
+- Added richer `blender_scene_info()` payloads with dimensions, collection membership, visibility flags, and world-space bounds.
+- Added object-level MCP tools for `blender_set_visibility(...)`, `blender_configure_camera(...)`, and `blender_render_snapshot(...)`.
+- Fixed addon `blender_exec_python(...)` execution scope so helper functions and shared names work reliably in one namespace.
+- Unified addon viewport capture through the new snapshot path and ensured snapshot output folders are created automatically.
+- Bundled the Blender addon as `codex_blender_mcp_addon.zip` in the repo so users no longer need to create the zip themselves.
+- Added a repo copy of the Codex skill so teams can load the MCP usage guidance directly from this repository.
+
+## Codex Skill
+
+If you want to load the workflow guidance into Codex from this repo, use:
+
+- `skills/codex-mcp-usage/SKILL.md`
+
+That skill includes the MCP workflow plus geometry-review rules about:
+
+- checking that intended components are connected
+- avoiding unintended gaps between mating parts
+- grouping related components when they should move or render together
 
 ## 1) Install MCP Package
 
@@ -19,16 +42,19 @@ pip install -e .
 
 ## 2) Install Blender Addon (Realtime Mode)
 
-1. Create zip file from `blender_addon` directory contents:
+1. In Blender: `Edit > Preferences > Add-ons > Install...`
+2. Select the bundled archive: `codex_blender_mcp_addon.zip`
+3. Enable addon: `Codex Blender MCP Bridge`
+4. Open `3D View > Sidebar > Codex MCP` tab
+5. Set host/port (`127.0.0.1:9877`) and press `Start`
+
+If you modify files under `blender_addon/`, rebuild the bundled archive from the repo root:
+
 ```powershell
-cd codex_mcp
+if (Test-Path blender_addon\__pycache__) { Remove-Item blender_addon\__pycache__ -Recurse -Force }
+if (Test-Path codex_blender_mcp_addon.zip) { Remove-Item codex_blender_mcp_addon.zip -Force }
 Compress-Archive -Path blender_addon\* -DestinationPath codex_blender_mcp_addon.zip -Force
 ```
-2. In Blender: `Edit > Preferences > Add-ons > Install...`
-3. Select `codex_blender_mcp_addon.zip`.
-4. Enable addon: `Codex Blender MCP Bridge`.
-5. Open `3D View > Sidebar > Codex MCP` tab.
-6. Set host/port (`127.0.0.1:9877`) and press `Start`.
 
 ## 3) Configure MCP Server for Addon Mode
 
@@ -71,8 +97,18 @@ Example Codex MCP config:
 Use MCP tool:
 
 - `blender_capture_viewport(save_path)`
+- `blender_configure_camera(...)`
+- `blender_set_visibility(object_names, isolate=True)`
+- `blender_render_snapshot(save_path, render_mode="viewport" | "workbench" | "eevee" | "cycles", ...)`
 
-This captures the active `VIEW_3D` viewport and saves a PNG so Codex can inspect design progress and suggest next changes.
+These tools support deterministic technical snapshots:
+
+- configure a named camera and point it at coordinates or an object
+- isolate selected objects before capture
+- capture the active `VIEW_3D` viewport in addon mode
+- render a still image through Workbench/Eevee/Cycles when needed
+
+`blender_scene_info()` now also includes per-object dimensions, collection membership, visibility flags, and world-space bounds.
 
 ## Subprocess Mode (Optional)
 
@@ -81,4 +117,4 @@ Set:
 - `BLENDER_MCP_MODE=subprocess`
 - `BLENDER_PATH=C:\Program Files\Blender Foundation\Blender 5.0\blender.exe`
 
-This mode does not provide live viewport updates.
+This mode does not provide live viewport/OpenGL updates, but it does support camera configuration and non-viewport still renders through `blender_render_snapshot(..., render_mode="workbench" | "eevee" | "cycles")`.
