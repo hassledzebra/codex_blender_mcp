@@ -20,6 +20,7 @@ Codex MCP server with two execution modes:
 - Unified addon viewport capture through the new snapshot path and ensured snapshot output folders are created automatically.
 - Bundled the Blender addon as `codex_blender_mcp_addon.zip` in the repo so users no longer need to create the zip themselves.
 - Added a repo copy of the Codex skill so teams can load the MCP usage guidance directly from this repository.
+- Added Poly Haven asset discovery and download tools so Codex can pull existing public models into the MCP workflow when that is a better starting point than modeling from scratch.
 
 ## Codex Skill
 
@@ -64,6 +65,7 @@ Environment variables:
 - `BLENDER_ADDON_HOST=127.0.0.1`
 - `BLENDER_ADDON_PORT=9877`
 - `BLENDER_TIMEOUT_SECONDS=60`
+- `BLENDER_POLYHAVEN_USER_AGENT=blender-codex-mcp/0.1.0 (contact: you@example.com)`
 
 Example Codex MCP config:
 
@@ -77,7 +79,8 @@ Example Codex MCP config:
         "BLENDER_MCP_MODE": "addon",
         "BLENDER_ADDON_HOST": "127.0.0.1",
         "BLENDER_ADDON_PORT": "9877",
-        "BLENDER_TIMEOUT_SECONDS": "60"
+        "BLENDER_TIMEOUT_SECONDS": "60",
+        "BLENDER_POLYHAVEN_USER_AGENT": "blender-codex-mcp/0.1.0 (contact: you@example.com)"
       }
     }
   }
@@ -109,6 +112,23 @@ These tools support deterministic technical snapshots:
 - render a still image through Workbench/Eevee/Cycles when needed
 
 `blender_scene_info()` now also includes per-object dimensions, collection membership, visibility flags, and world-space bounds.
+
+## Poly Haven Assets
+
+Use MCP tools:
+
+- `polyhaven_get_categories(asset_type="models")`
+- `polyhaven_search_assets(query="actuator", asset_type="models", categories=["industrial"])`
+- `polyhaven_download_asset(asset_id="office_chair", dest_dir="C:\\path\\to\\assets", prefer_format="blend", import_into_blender=True)`
+
+Behavior:
+
+- searches Poly Haven's public asset index for existing components before you model them manually
+- downloads the best matching model format, preferring `.blend`, then `.glb`/`.gltf`, `.fbx`, and `.obj`
+- downloads detected dependency files when the API exposes them
+- optionally imports the downloaded model into the active Blender scene and groups imported objects into `PolyHaven_<asset_id>`
+
+Set a real contact string in `BLENDER_POLYHAVEN_USER_AGENT`; Poly Haven asks API clients to identify themselves.
 
 ## Subprocess Mode (Optional)
 

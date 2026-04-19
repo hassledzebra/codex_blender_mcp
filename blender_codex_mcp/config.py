@@ -11,6 +11,7 @@ class Settings:
     mode: str
     addon_host: str
     addon_port: int
+    polyhaven_user_agent: str
 
 
 def load_settings() -> Settings:
@@ -33,4 +34,11 @@ def load_settings() -> Settings:
         mode=os.getenv("BLENDER_MCP_MODE", "addon").strip().lower() or "addon",
         addon_host=os.getenv("BLENDER_ADDON_HOST", "127.0.0.1").strip() or "127.0.0.1",
         addon_port=addon_port,
+        polyhaven_user_agent=(
+            os.getenv(
+                "BLENDER_POLYHAVEN_USER_AGENT",
+                "blender-codex-mcp/0.1.0 (contact: local-codex-user)",
+            ).strip()
+            or "blender-codex-mcp/0.1.0 (contact: local-codex-user)"
+        ),
     )

@@ -8,6 +8,14 @@ from mcp.server.fastmcp import FastMCP
 from .addon_client import AddonClientError, AddonEndpoint, request as addon_request
 from .blender_runner import BlenderRunnerError, extract_json_marker, run_blender_python
 from .config import load_settings
+from .polyhaven import (
+    PolyHavenError,
+    download_asset_files,
+    get_categories as polyhaven_get_categories_impl,
+    get_files as polyhaven_get_files,
+    search_assets as polyhaven_search_assets_impl,
+    select_download_files,
+)
 
 mcp = FastMCP("blender-codex-mcp")
 settings = load_settings()
@@ -54,6 +62,108 @@ def _run_subprocess_script(script: str, *, blend_file: str | None = None, timeou
     except BlenderRunnerError as exc:
         return _tool_error(str(exc))
     return result.to_dict()
+
+
+def _import_model_into_blender(
+    *,
+    asset_id: str,
+    main_file_path: str,
+    blend_file: str | None = None,
+) -> dict:
+    main_path = Path(main_file_path).expanduser().resolve()
+    suffix = main_path.suffix.lower()
+    collection_name = f"PolyHaven_{asset_id}"
+    script = dedent(
+        f"""
+        import json
+        from pathlib import Path
+        import bpy
+
+        asset_path = Path(r"{str(main_path)}")
+        collection_name = {_py_literal(collection_name)}
+        imported_collection = bpy.data.collections.get(collection_name)
+        if imported_collection is None:
+            imported_collection = bpy.data.collections.new(collection_name)
+            bpy.context.scene.collection.children.link(imported_collection)
+
+        before_objects = set(obj.name for obj in bpy.data.objects)
+
+        suffix = asset_path.suffix.lower()
+        if suffix == ".blend":
+            with bpy.data.libraries.load(str(asset_path), link=False) as (data_from, data_to):
+                data_to.collections = list(data_from.collections)
+                data_to.objects = list(data_from.objects)
+            for collection in data_to.collections:
+                if collection and collection.name not in bpy.context.scene.collection.children:
+                    try:
+                        bpy.context.scene.collection.children.link(collection)
+                    except RuntimeError:
+                        pass
+            for obj in data_to.objects:
+                if obj and obj.name not in imported_collection.objects:
+                    if obj.name not in bpy.context.scene.collection.objects:
+                        try:
+                            bpy.context.scene.collection.objects.link(obj)
+                        except RuntimeError:
+                            pass
+        elif suffix in {{".glb", ".gltf"}}:
+            bpy.ops.import_scene.gltf(filepath=str(asset_path))
+        elif suffix == ".fbx":
+            bpy.ops.import_scene.fbx(filepath=str(asset_path))
+        elif suffix == ".obj":
+            importer = getattr(bpy.ops.wm, "obj_import", None)
+            if importer is not None:
+                importer(filepath=str(asset_path))
+            else:
+                bpy.ops.import_scene.obj(filepath=str(asset_path))
+        else:
+            raise RuntimeError(f"Unsupported import format: {{suffix}}")
+
+        imported_names = sorted(set(obj.name for obj in bpy.data.objects) - before_objects)
+        for name in imported_names:
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                continue
+            if obj.name not in imported_collection.objects:
+                try:
+                    imported_collection.objects.link(obj)
+                except RuntimeError:
+                    pass
+
+        bpy.context.view_layer.update()
+        result = {{
+            "asset_id": {_py_literal(asset_id)},
+            "collection_name": imported_collection.name,
+            "imported_objects": imported_names,
+            "primary_file": str(asset_path),
+        }}
+        print("__MCP_JSON_START__")
+        print(json.dumps(result))
+        print("__MCP_JSON_END__")
+        """
+    )
+
+    if _use_addon_mode():
+        response = blender_exec_python(python_code=script, blend_file=blend_file)
+        if not response.get("ok"):
+            return response
+        if isinstance(response.get("result"), dict):
+            return {"ok": True, "import": response["result"], "raw": response}
+        stdout = response.get("stdout", "")
+        try:
+            data = extract_json_marker(stdout, start="__MCP_JSON_START__", end="__MCP_JSON_END__")
+        except BlenderRunnerError:
+            return {"ok": True, "raw": response}
+        return {"ok": True, "import": data, "raw": response}
+
+    payload = _run_subprocess_script(script, blend_file=blend_file)
+    if not payload.get("ok"):
+        return payload
+    try:
+        data = extract_json_marker(payload.get("stdout", ""), start="__MCP_JSON_START__", end="__MCP_JSON_END__")
+    except BlenderRunnerError as exc:
+        return _tool_error(str(exc), details=payload)
+    return {"ok": True, "import": data, "raw": payload}
 
 
 @mcp.tool()
@@ -621,6 +731,85 @@ def blender_capture_viewport(save_path: str | None = None) -> dict:
     if _use_addon_mode():
         return _addon_call("viewport_snapshot", save_path=save_path)
     return _tool_error("Viewport capture is only available in addon mode.")
+
+
+@mcp.tool()
+def polyhaven_get_categories(asset_type: str = "models") -> dict:
+    try:
+        payload = polyhaven_get_categories_impl(
+            asset_type=asset_type,
+            user_agent=settings.polyhaven_user_agent,
+        )
+    except PolyHavenError as exc:
+        return _tool_error(str(exc))
+    return {"ok": True, **payload}
+
+
+@mcp.tool()
+def polyhaven_search_assets(
+    query: str = "",
+    asset_type: str = "models",
+    categories: list[str] | None = None,
+    limit: int = 10,
+) -> dict:
+    try:
+        payload = polyhaven_search_assets_impl(
+            query=query,
+            asset_type=asset_type,
+            categories=categories,
+            limit=limit,
+            user_agent=settings.polyhaven_user_agent,
+        )
+    except PolyHavenError as exc:
+        return _tool_error(str(exc))
+    return {"ok": True, **payload}
+
+
+@mcp.tool()
+def polyhaven_download_asset(
+    asset_id: str,
+    dest_dir: str,
+    prefer_format: str | None = None,
+    resolution: str | None = None,
+    import_into_blender: bool = False,
+    blend_file: str | None = None,
+) -> dict:
+    try:
+        files_payload = polyhaven_get_files(asset_id=asset_id, user_agent=settings.polyhaven_user_agent)
+        selection = select_download_files(
+            files_payload,
+            prefer_format=prefer_format,
+            resolution=resolution,
+        )
+        download = download_asset_files(
+            selection,
+            dest_dir=dest_dir,
+            user_agent=settings.polyhaven_user_agent,
+        )
+    except PolyHavenError as exc:
+        return _tool_error(str(exc))
+
+    response = {
+        "ok": True,
+        "asset_id": asset_id,
+        "download": download,
+    }
+    if import_into_blender:
+        import_result = _import_model_into_blender(
+            asset_id=asset_id,
+            main_file_path=download["primary_path"],
+            blend_file=blend_file,
+        )
+        if not import_result.get("ok"):
+            return {
+                "ok": False,
+                "asset_id": asset_id,
+                "download": download,
+                "import": import_result,
+                "error": "Downloaded asset but Blender import failed.",
+            }
+        response["import"] = import_result.get("import", import_result)
+    return response
 
 
 def main() -> None:
